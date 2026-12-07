@@ -1,0 +1,15 @@
+#!/bin/sh
+# Linker driver for x86_64-pc-windows-gnu using zig's bundled mingw-w64 (UCRT).
+args=""
+for a in "$@"; do
+  case "$a" in
+    -lgcc_s|-lgcc|-lmsvcrt|--disable-auto-image-base|-Wl,--disable-auto-image-base|-l:libpthread.a|*.def) ;;
+    -lgcc_eh) args="$args '-lunwind'" ;;
+    -lwindows.0.*)
+      v=${a#-lwindows.}; f=$(ls $HOME/.cargo/registry/src/*/windows_x86_64_gnu-${v%.0}.*/lib/libwindows.$v.a 2>/dev/null | head -1)
+      args="$args '$f'" ;;
+    -lsynchronization) args="$args '-lapi-ms-win-core-synch-l1-2-0'" ;;
+    *) args="$args '$(printf "%s" "$a" | sed "s/'/'\\\\''/g")'" ;;
+  esac
+done
+eval exec zig cc -target x86_64-windows-gnu $args

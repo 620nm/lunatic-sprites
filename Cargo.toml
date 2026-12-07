@@ -1,0 +1,34 @@
+[package]
+name = "lunatic-sprites"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+asefile = "0.3.8"
+# No `system_fonts`: egui's bundled emoji/icon fonts keep button glyphs identical on every OS.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
+image = { version = "0.24", default-features = false, features = ["png", "gif"] }
+notify = "8"
+raw-window-handle = "0.6"
+rfd = "0.17"
+spritefusion-sprite-normals = { version = "0.1.0", path = "../spritefusion-sprite-normals", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+
+# CPU lighting runs every frame; keep debug builds interactive on large sprites.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+
+[dev-dependencies]
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
