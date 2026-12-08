@@ -1816,6 +1816,7 @@ name = "lunatic-sprites"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "asefile",
  "eframe",
  "image 0.24.9",

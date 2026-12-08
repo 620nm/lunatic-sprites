@@ -125,3 +125,112 @@ fn dropped_aseprite_goes_to_albedo_with_its_map_layers() {
     assert!(app.map(Slot::Normal).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn events(events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        events,
+        ..input(&[])
+    }
+}
+
+fn click(ctx: &egui::Context, app: &mut App, at: egui::Pos2, button: egui::PointerButton) {
+    let button_event = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(ctx, app, events(vec![egui::Event::PointerMoved(at)]));
+    frame(ctx, app, events(vec![button_event(true)]));
+    frame(ctx, app, events(vec![button_event(false)]));
+    frame(ctx, app, input(&[]));
+}
+
+fn key(k: egui::Key) -> Vec<egui::Event> {
+    vec![egui::Event::Key {
+        key: k,
+        physical_key: Some(k),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]
+}
+
+#[test]
+fn light_tool_adds_selects_moves_and_removes_lights() {
+    let dir = scratch("lights");
+    let albedo = dir.join("tile.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([180, 120, 90, 255]))
+        .save(&albedo)
+        .unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(&cc, Vec::new());
+    frame(&ctx, &mut app, input(&[]));
+    frame(&ctx, &mut app, input(&[&albedo]));
+    frame(&ctx, &mut app, input(&[]));
+    frame(&ctx, &mut app, events(key(egui::Key::L)));
+    assert_eq!(app.test_lights(), (1, 0));
+
+    // Click empty canvas: a new light there, selected.
+    let at = app.test_screen_of(egui::pos2(3.5, 12.5));
+    click(&ctx, &mut app, at, egui::PointerButton::Primary);
+    assert_eq!(app.test_lights(), (2, 1));
+    assert!(app.test_light_pos(1).distance(egui::pos2(3.5, 12.5)) < 0.01);
+
+    // Click the first light's marker: it is selected, nothing is added.
+    let first = app.test_screen_of(app.test_light_pos(0));
+    click(&ctx, &mut app, first, egui::PointerButton::Primary);
+    assert_eq!(app.test_lights(), (2, 0));
+
+    // Right-click the first light: removed; the selection follows the remaining light.
+    click(&ctx, &mut app, first, egui::PointerButton::Secondary);
+    assert_eq!(app.test_lights(), (1, 0));
+    assert!(app.test_light_pos(0).distance(egui::pos2(3.5, 12.5)) < 0.01);
+
+    // The last light cannot be removed.
+    frame(&ctx, &mut app, events(key(egui::Key::Delete)));
+    assert_eq!(app.test_lights(), (1, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pasted_path_and_image_load_into_the_albedo() {
+    let dir = scratch("paste");
+    let file = dir.join("pasted source.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255]))
+        .save(&file)
+        .unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(&cc, Vec::new());
+    frame(&ctx, &mut app, input(&[]));
+
+    // A file manager's text/uri-list, as eframe's backend hands it over.
+    let uri = format!("file://{}", file.display()).replace(' ', "%20");
+    app.test_expect_paste();
+    frame(&ctx, &mut app, events(vec![egui::Event::Paste(uri)]));
+    frame(&ctx, &mut app, input(&[]));
+    assert_eq!(app.map(Slot::Albedo).unwrap().get_pixel(0, 0)[2], 30);
+
+    // An image (e.g. copied from Aseprite): saved to the cache and loaded.
+    let img = egui::ColorImage::new([8, 8], vec![egui::Color32::from_rgb(200, 100, 50); 64]);
+    app.test_expect_paste();
+    frame(
+        &ctx,
+        &mut app,
+        events(vec![egui::Event::PasteImage(Arc::new(img))]),
+    );
+    frame(&ctx, &mut app, input(&[]));
+    assert_eq!(app.map(Slot::Albedo).unwrap().get_pixel(0, 0)[0], 200);
+    let saved = app.test_albedo_path().unwrap();
+    assert!(
+        saved
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("pasted-")
+    );
+    std::fs::remove_file(saved).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

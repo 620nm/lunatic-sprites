@@ -12,7 +12,7 @@ use image::RgbaImage;
 
 use crate::editor::Editor;
 use crate::generate::{self, Algorithm, MaskParams, NormalParams, Preset};
-use crate::lighting::{self, Light, NormalField};
+use crate::lighting::{self, Falloff, Light, NormalField, Scene};
 use crate::loader::{self, Decoded, Slot};
 use crate::theme;
 use crate::watch::FileWatcher;
@@ -89,7 +89,47 @@ struct GeneratorDialog {
 }
 
 /// Everything the canvas texture depends on: revision, view, light bits, frame, background.
-type RenderKey = (u64, View, [u32; 9], usize, bool, [u8; 3], bool);
+type RenderKey = (u64, View, Vec<u32>, usize, bool, [u8; 3], bool);
+
+/// Lights beyond this would make every frame slower without helping the preview.
+const MAX_LIGHTS: usize = 32;
+
+/// One point light in the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PointLight {
+    /// Position in image pixels.
+    pos: Pos2,
+    color: Color32,
+    brightness: f32,
+    falloff: f32,
+    height: f32,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            pos: pos2(0.0, 0.0),
+            color: Color32::WHITE,
+            brightness: DEFAULT_BRIGHTNESS,
+            falloff: DEFAULT_FALLOFF,
+            height: DEFAULT_HEIGHT,
+        }
+    }
+}
+
+impl PointLight {
+    fn to_light(self) -> Light {
+        let c = self.color;
+        Light {
+            x: self.pos.x,
+            y: self.pos.y,
+            height: self.height,
+            falloff: self.falloff,
+            brightness: self.brightness,
+            color: [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0),
+        }
+    }
+}
 
 const DEFAULT_BRIGHTNESS: f32 = 2.5;
 const DEFAULT_FALLOFF: f32 = 70.0;
@@ -109,13 +149,16 @@ pub struct App {
     revision: u64,
 
     // Light
-    brightness: f32,
-    falloff: f32,
-    height: f32,
+    /// Every light in the scene; `active` is the one the sliders and the mouse control.
+    lights: Vec<PointLight>,
+    active: usize,
+    /// Light tool: click to add lights, drag to move them, right-click to remove.
+    light_tool: bool,
+    /// Light being dragged by the light tool.
+    dragging_light: Option<usize>,
+    falloff_model: Falloff,
     ambient: f32,
     mask_strength: f32,
-    light_color: Color32,
-    light_pos: Pos2,
     cursor_mode: CursorMode,
     follow_mouse: bool,
     view: View,
@@ -151,6 +194,8 @@ pub struct App {
     /// Successful file loads (initial, dropped, browsed or reloaded).
     loads: u32,
     logged_status: String,
+    /// Ctrl+V found nothing through arboard; take egui's own clipboard read next frame.
+    paste_fallback: Option<Option<Slot>>,
 }
 
 impl App {
@@ -169,13 +214,13 @@ impl App {
             frame_started: Instant::now(),
             generated: [None, None],
             revision: 1,
-            brightness: DEFAULT_BRIGHTNESS,
-            falloff: DEFAULT_FALLOFF,
-            height: DEFAULT_HEIGHT,
+            lights: vec![PointLight::default()],
+            active: 0,
+            light_tool: false,
+            dragging_light: None,
+            falloff_model: Falloff::default(),
             ambient: DEFAULT_AMBIENT,
             mask_strength: DEFAULT_MASK,
-            light_color: Color32::WHITE,
-            light_pos: pos2(0.0, 0.0),
             cursor_mode: CursorMode::Advanced,
             follow_mouse: true,
             view: View::Final,
@@ -204,6 +249,7 @@ impl App {
             reloads: 0,
             loads: 0,
             logged_status: String::new(),
+            paste_fallback: None,
         };
         drop(tx);
         for path in files {
@@ -526,7 +572,7 @@ impl App {
     fn reload(&mut self, slot: Slot, path: PathBuf, decoded: Decoded) {
         let frame = self.frame;
         let fit = self.fit_pending;
-        let (zoom, pan, light) = (self.zoom, self.pan, self.light_pos);
+        let (zoom, pan, lights) = (self.zoom, self.pan, self.lights.clone());
         let resized =
             self.map(slot).map(RgbaImage::dimensions) != Some(decoded.albedo.dimensions());
         self.install(slot, path.clone(), decoded);
@@ -540,7 +586,7 @@ impl App {
             self.fit_pending = fit;
             self.zoom = zoom;
             self.pan = pan;
-            self.light_pos = light;
+            self.lights = lights;
         }
         self.reloads += 1;
         let name = path
@@ -551,7 +597,7 @@ impl App {
 
     fn center_light(&mut self) {
         if let Some((w, h)) = self.size() {
-            self.light_pos = pos2(w as f32 * 0.5, h as f32 * 0.35);
+            self.light_mut().pos = pos2(w as f32 * 0.5, h as f32 * 0.35);
         }
     }
 
@@ -588,35 +634,178 @@ impl App {
             self.dnd_hover = None;
         }
         for (paths, pos) in drops {
-            let target = pos.and_then(|p| {
-                Slot::ALL
-                    .into_iter()
-                    .find(|s| self.card_rects[s.index()].contains(p))
-            });
-            for (n, path) in paths.into_iter().enumerate() {
-                let slot = match target {
-                    Some(slot) if n == 0 => slot,
-                    _ if loader::is_aseprite(&path) => Slot::Albedo,
-                    _ => Slot::guess_from_name(&path),
-                };
-                self.request_load(slot, path, true);
+            let target = self.card_at(pos);
+            self.load_paths(paths, target);
+        }
+    }
+
+    /// The texture card under `pos`, if any.
+    fn card_at(&self, pos: Option<Pos2>) -> Option<Slot> {
+        let p = pos?;
+        Slot::ALL
+            .into_iter()
+            .find(|s| self.card_rects[s.index()].contains(p))
+    }
+
+    /// Load dropped or pasted files: the first into `target` if given, the rest by name.
+    fn load_paths(&mut self, paths: Vec<PathBuf>, target: Option<Slot>) {
+        for (n, path) in paths.into_iter().enumerate() {
+            let slot = match target {
+                Some(slot) if n == 0 => slot,
+                _ if loader::is_aseprite(&path) => Slot::Albedo,
+                _ => Slot::guess_from_name(&path),
+            };
+            self.request_load(slot, path, true);
+        }
+    }
+
+    // ---------------------------------------------------------------- clipboard
+
+    /// Ctrl+V (or Shift+Insert / the Paste key) pastes a file or an image into the card
+    /// under the mouse, or into the Albedo. Text fields still get copy, cut and paste.
+    fn handle_clipboard(&mut self, ctx: &egui::Context) {
+        // Never call other `ctx` methods inside `ctx.input`: its lock is not re-entrant.
+        let typing = ctx.egui_wants_keyboard_input();
+        let (paste, copy, cut, pointer) = ctx.input(|i| {
+            let mut paste = false;
+            let mut copy = false;
+            let mut cut = false;
+            for e in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = e
+                {
+                    match key {
+                        Key::V if modifiers.command && !modifiers.alt => paste = true,
+                        Key::Insert if modifiers.shift => paste = true,
+                        Key::Paste => paste = true,
+                        Key::C if modifiers.command => copy = true,
+                        Key::Insert if modifiers.command => copy = true,
+                        Key::Copy => copy = true,
+                        Key::X if modifiers.command => cut = true,
+                        Key::Cut => cut = true,
+                        _ => {}
+                    }
+                }
             }
+            (paste, copy, cut, i.pointer.latest_pos())
+        });
+
+        // Answers to an earlier RequestPaste.
+        if let Some(target) = self.paste_fallback.take() {
+            let events = ctx.input(|i| i.events.clone());
+            for e in events {
+                match e {
+                    egui::Event::Paste(text) => {
+                        let files = crate::paste::parse_paths(&text);
+                        if files.is_empty() {
+                            self.status =
+                                "Clipboard text is not a path to an image or Aseprite file.".into();
+                        } else {
+                            self.load_paths(files, target);
+                        }
+                    }
+                    egui::Event::PasteImage(img) => {
+                        let bytes: Vec<u8> = img
+                            .pixels()
+                            .iter()
+                            .flat_map(|c| c.to_srgba_unmultiplied())
+                            .collect();
+                        let [w, h] = img.resolution();
+                        match crate::paste::from_rgba(w, h, bytes) {
+                            Some(img) => self.load_pasted_image(&img, target),
+                            None => self.status = "Clipboard image is empty.".into(),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if typing {
+            // Text fields: restore the shortcuts eframe no longer translates.
+            if copy || cut {
+                ctx.input_mut(|i| {
+                    i.events.push(if cut {
+                        egui::Event::Cut
+                    } else {
+                        egui::Event::Copy
+                    })
+                });
+            }
+            if paste {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            return;
+        }
+        if !paste || self.pending.is_some() {
+            return;
+        }
+        let target = self.card_at(pointer);
+        self.paste(ctx, target);
+    }
+
+    /// Load whatever the system clipboard holds into `target` (or by name / the Albedo).
+    fn paste(&mut self, ctx: &egui::Context, target: Option<Slot>) {
+        match crate::paste::read() {
+            Some(crate::paste::Clip::Files(files)) => self.load_paths(files, target),
+            Some(crate::paste::Clip::Image(img)) => self.load_pasted_image(&img, target),
+            None => {
+                // arboard could not read it (e.g. no data-control on this compositor);
+                // let eframe's own clipboard backend try.
+                self.paste_fallback = Some(target);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                self.status = "Nothing to paste: copy an image, or a PNG/GIF/Aseprite file.".into();
+            }
+        }
+    }
+
+    fn load_pasted_image(&mut self, img: &RgbaImage, target: Option<Slot>) {
+        match crate::paste::save_image(img) {
+            Ok(path) => self.request_load(target.unwrap_or(Slot::Albedo), path, true),
+            Err(e) => self.status = format!("Could not paste image: {e:#}"),
         }
     }
 
     // ---------------------------------------------------------------- rendering
 
-    pub fn light(&self) -> Light {
-        let c = self.light_color;
-        Light {
-            x: self.light_pos.x,
-            y: self.light_pos.y,
-            height: self.height,
-            falloff: self.falloff,
-            brightness: self.brightness,
-            ambient: self.ambient / 100.0,
-            mask_strength: self.mask_strength / 100.0,
-            color: [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0),
+    /// The light the sliders and the mouse control.
+    fn light(&self) -> &PointLight {
+        &self.lights[self.active.min(self.lights.len() - 1)]
+    }
+
+    fn light_mut(&mut self) -> &mut PointLight {
+        let i = self.active.min(self.lights.len() - 1);
+        &mut self.lights[i]
+    }
+
+    pub fn scene_lights(&self) -> Vec<Light> {
+        self.lights.iter().map(|l| l.to_light()).collect()
+    }
+
+    /// Add a copy of the active light at `pos` and make it active.
+    fn add_light(&mut self, pos: Pos2) {
+        if self.lights.len() >= MAX_LIGHTS {
+            self.status = format!("At most {MAX_LIGHTS} lights.");
+            return;
+        }
+        let mut l = *self.light();
+        l.pos = pos;
+        self.lights.push(l);
+        self.active = self.lights.len() - 1;
+    }
+
+    fn remove_light(&mut self, i: usize) {
+        if self.lights.len() > 1 && i < self.lights.len() {
+            self.lights.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+            self.active = self.active.min(self.lights.len() - 1);
+            self.dragging_light = None;
         }
     }
 
@@ -659,12 +848,18 @@ impl App {
                     }
                 };
                 let normals = self.normal_field.as_ref().map(|(_, _, f)| f);
+                let lights = self.scene_lights();
                 lighting::shade(
                     albedo,
                     normals,
                     self.map(Slot::Mask),
                     &hidden,
-                    &self.light(),
+                    &Scene {
+                        model: self.falloff_model,
+                        ambient: self.ambient / 100.0,
+                        mask_strength: self.mask_strength / 100.0,
+                        lights: &lights,
+                    },
                 )
             }
             View::Albedo => hide(self.albedo_image()?.clone()),
@@ -718,23 +913,19 @@ impl App {
     fn update_texture(&mut self, ctx: &egui::Context) {
         self.prepare_generated();
         let view = self.displayed_view();
-        let l = self.light();
-        let light_key = [
-            l.x,
-            l.y,
-            l.height,
-            l.falloff,
-            l.brightness,
-            l.ambient,
-            l.mask_strength,
-            f32::from_bits(u32::from_le_bytes(self.light_color.to_array())),
-            0.0,
-        ]
-        .map(f32::to_bits);
-        let light_key = if view == View::Final {
-            light_key
+        let light_key: Vec<u32> = if view == View::Final {
+            let mut k = vec![
+                self.falloff_model as u32,
+                self.ambient.to_bits(),
+                self.mask_strength.to_bits(),
+            ];
+            for l in &self.lights {
+                k.extend([l.pos.x, l.pos.y, l.height, l.falloff, l.brightness].map(f32::to_bits));
+                k.push(u32::from_le_bytes(l.color.to_array()));
+            }
+            k
         } else {
-            [0; 9]
+            Vec::new()
         };
         let key = (
             self.revision,
@@ -745,7 +936,7 @@ impl App {
             self.bg_color,
             self.texture.is_some(),
         );
-        if self.rendered_key == Some(key) {
+        if self.rendered_key.as_ref() == Some(&key) {
             return;
         }
         self.rendered_key = Some(key);
@@ -1010,8 +1201,34 @@ impl App {
                     }
                 });
             ui.separator();
-            ui.label("Light Color").on_hover_text("Color of the point light.");
-            ui.color_edit_button_srgba(&mut self.light_color);
+            ui.label("Lighting").on_hover_text("Falloff model. Hover an option to see its formula.");
+            egui::ComboBox::from_id_salt("falloff_model")
+                .selected_text(self.falloff_model.label())
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for m in Falloff::ALL {
+                        ui.selectable_value(&mut self.falloff_model, m, m.label())
+                            .on_hover_text(
+                                egui::RichText::new(format!("{}\n\n{}", m.origin(), m.formula()))
+                                    .monospace(),
+                            );
+                    }
+                })
+                .response
+                .on_hover_text(
+                    egui::RichText::new(format!(
+                        "{}\n\n{}",
+                        self.falloff_model.origin(),
+                        self.falloff_model.formula()
+                    ))
+                    .monospace(),
+                );
+            ui.separator();
+            ui.label("Light Color").on_hover_text("Color of the selected light.");
+            let mut color = self.light().color;
+            if ui.color_edit_button_srgba(&mut color).changed() {
+                self.light_mut().color = color;
+            }
             ui.separator();
             ui.label("Light Cursor")
                 .on_hover_text("Simple (7) · Advanced (8) · Off (9)");
@@ -1024,7 +1241,9 @@ impl App {
                     ui.selectable_value(&mut self.cursor_mode, CursorMode::Off, "Off");
                 });
             ui.checkbox(&mut self.follow_mouse, "Follow Mouse")
-                .on_hover_text("Makes the light follow your mouse. Press F to toggle. Otherwise click or drag to place it.");
+                .on_hover_text("Makes the selected light follow your mouse. Press F to toggle. Otherwise click or drag to place it.");
+            ui.separator();
+            self.lights_ui(ui);
             ui.separator();
             ui.label("BG Color").on_hover_text("Color used to identify the background.");
             let before = (self.bg_color, self.hide_bg);
@@ -1049,14 +1268,15 @@ impl App {
 
     fn sliders(&mut self, ui: &mut egui::Ui) {
         let width = (ui.available_width() - 4.0 * 16.0) / 5.0;
+        let mut l = *self.light();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             slider(
                 ui,
                 width,
                 "Brightness",
-                "Strength of the point light. Shift+Drag on canvas.",
-                &mut self.brightness,
+                "Strength of the selected light. Shift+Drag on canvas.",
+                &mut l.brightness,
                 0.0..=25.0,
                 DEFAULT_BRIGHTNESS,
                 0.1,
@@ -1066,8 +1286,8 @@ impl App {
                 ui,
                 width,
                 "Falloff",
-                "Distance over which light fades. Ctrl+Drag on canvas.",
-                &mut self.falloff,
+                "Distance over which the selected light fades. Ctrl+Drag on canvas.",
+                &mut l.falloff,
                 10.0..=200.0,
                 DEFAULT_FALLOFF,
                 1.0,
@@ -1077,8 +1297,8 @@ impl App {
                 ui,
                 width,
                 "Height",
-                "Height of the light above the surface. Alt+Drag on canvas.",
-                &mut self.height,
+                "Height of the selected light above the surface. Alt+Drag on canvas.",
+                &mut l.height,
                 5.0..=200.0,
                 DEFAULT_HEIGHT,
                 1.0,
@@ -1107,6 +1327,81 @@ impl App {
                 "%",
             );
         });
+        *self.light_mut() = l;
+    }
+
+    /// Light list: select, add, remove, and the light tool toggle.
+    fn lights_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Lights").on_hover_text(
+            "Every light adds up. The selected light follows the sliders, Light Color and the mouse.",
+        );
+        let mut select = None;
+        for (i, l) in self.lights.iter().enumerate() {
+            let selected = i == self.active;
+            let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            let p = ui.painter();
+            if selected {
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, theme::ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(4), Color32::from_white_alpha(20));
+            }
+            p.circle(
+                rect.center(),
+                6.0,
+                l.color,
+                Stroke::new(1.0, Color32::from_black_alpha(200)),
+            );
+            p.text(
+                rect.right_bottom() - vec2(1.0, 0.0),
+                Align2::RIGHT_BOTTOM,
+                format!("{}", i + 1),
+                FontId::monospace(9.0),
+                theme::TEXT_SECONDARY,
+            );
+            let resp = resp.on_hover_text(format!(
+                "Light {} · ×{:.1} · falloff {:.0} · height {:.0}\nClick to select, right-click to remove.",
+                i + 1,
+                l.brightness,
+                l.falloff,
+                l.height
+            ));
+            if resp.clicked() {
+                select = Some((i, false));
+            } else if resp.secondary_clicked() {
+                select = Some((i, true));
+            }
+        }
+        match select {
+            Some((i, false)) => self.active = i,
+            Some((i, true)) => self.remove_light(i),
+            None => {}
+        }
+        if crate::icons::button(ui, crate::icons::Icon::Plus, crate::icons::square(ui), self.lights.len() < MAX_LIGHTS)
+            .on_hover_text("Add a light (a copy of the selected one). Or use the Light Tool (L) and click the canvas.")
+            .clicked()
+        {
+            let pos = self.light().pos + vec2(8.0, 8.0);
+            self.add_light(pos);
+        }
+        if crate::icons::button(
+            ui,
+            crate::icons::Icon::Minus,
+            crate::icons::square(ui),
+            self.lights.len() > 1,
+        )
+        .on_hover_text("Remove the selected light (Delete).")
+        .clicked()
+        {
+            self.remove_light(self.active);
+        }
+        ui.toggle_value(&mut self.light_tool, "Light Tool").on_hover_text(
+            "L: click the canvas to add a light, drag a light to move it, right-click a light to remove it.",
+        );
     }
 
     fn status_line(&mut self, ui: &mut egui::Ui) {
@@ -1244,27 +1539,44 @@ impl App {
             if response.dragged_by(egui::PointerButton::Primary)
                 && (mods.shift || mods.command || mods.alt)
             {
-                if mods.shift {
-                    self.brightness = (self.brightness + dx * 0.05).clamp(0.0, 25.0);
-                    self.drag_hint = Some(format!("Brightness {:.1}", self.brightness));
+                let l = self.light_mut();
+                let hint = if mods.shift {
+                    l.brightness = (l.brightness + dx * 0.05).clamp(0.0, 25.0);
+                    format!("Brightness {:.1}", l.brightness)
                 } else if mods.command {
-                    self.falloff = (self.falloff + dx * 0.5).clamp(10.0, 2000.0);
-                    self.drag_hint = Some(format!("Falloff {:.0} px", self.falloff));
+                    l.falloff = (l.falloff + dx * 0.5).clamp(10.0, 2000.0);
+                    format!("Falloff {:.0} px", l.falloff)
                 } else {
-                    self.height = (self.height + dx * 0.5).clamp(5.0, 2000.0);
-                    self.drag_hint = Some(format!("Height {:.0} px", self.height));
-                }
+                    l.height = (l.height + dx * 0.5).clamp(5.0, 2000.0);
+                    format!("Height {:.0} px", l.height)
+                };
+                self.drag_hint = Some(hint);
+            } else if self.light_tool {
+                let (zoom, pan) = (self.zoom, self.pan);
+                self.light_tool_input(
+                    &response,
+                    hover.filter(|_| over_canvas),
+                    |s| to_screen(zoom, pan, s),
+                    |p| to_image(zoom, pan, p),
+                );
             } else if let Some(p) = hover.filter(|_| over_canvas) {
                 let place = self.follow_mouse
                     || response.is_pointer_button_down_on()
                         && ui.input(|i| i.pointer.primary_down());
                 if place {
-                    self.light_pos = to_image(self.zoom, self.pan, p);
+                    let pos = to_image(self.zoom, self.pan, p);
+                    self.light_mut().pos = pos;
                 }
             }
         }
         let cursor = if panning || space {
             egui::CursorIcon::Grabbing
+        } else if self.light_tool {
+            if self.dragging_light.is_some() {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Crosshair
+            }
         } else if editor_active || self.follow_mouse || self.cursor_mode == CursorMode::Off {
             egui::CursorIcon::Crosshair
         } else {
@@ -1290,7 +1602,17 @@ impl App {
                 editor.paint_overlay(&painter, rect, self.zoom);
             }
             if self.editor.is_none() {
-                self.paint_light_cursor(&painter, to_screen(self.zoom, self.pan, self.light_pos));
+                for (i, l) in self.lights.iter().enumerate() {
+                    if i != self.active {
+                        self.paint_light_marker(
+                            &painter,
+                            to_screen(self.zoom, self.pan, l.pos),
+                            i,
+                            l,
+                        );
+                    }
+                }
+                self.paint_light_cursor(&painter, to_screen(self.zoom, self.pan, self.light().pos));
             }
         } else {
             painter.text(
@@ -1430,8 +1752,90 @@ impl App {
         self.pan = (canvas.size() - vec2(w as f32, h as f32) * self.zoom) * 0.5;
     }
 
+    /// Screen distance within which a click picks a light marker.
+    const LIGHT_PICK_RADIUS: f32 = 11.0;
+
+    /// The light whose marker is under `screen`, nearest first.
+    fn light_at(&self, screen: Pos2, to_screen: impl Fn(Pos2) -> Pos2) -> Option<usize> {
+        self.lights
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, to_screen(l.pos).distance(screen)))
+            .filter(|&(_, d)| d <= Self::LIGHT_PICK_RADIUS)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    fn light_tool_input(
+        &mut self,
+        response: &egui::Response,
+        hover: Option<Pos2>,
+        to_screen: impl Fn(Pos2) -> Pos2,
+        to_image: impl Fn(Pos2) -> Pos2,
+    ) {
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = response.interact_pointer_pos()
+            && let Some(i) = self.light_at(p, &to_screen)
+        {
+            self.active = i;
+            self.dragging_light = Some(i);
+        }
+        if let Some(i) = self.dragging_light {
+            if response.dragged_by(egui::PointerButton::Primary)
+                && let Some(p) = hover.or(response.interact_pointer_pos())
+                && let Some(l) = self.lights.get_mut(i)
+            {
+                l.pos = to_image(p);
+            }
+            if response.drag_stopped() {
+                self.dragging_light = None;
+            }
+            return;
+        }
+        let Some(p) = response.interact_pointer_pos() else {
+            return;
+        };
+        if response.clicked_by(egui::PointerButton::Primary) {
+            match self.light_at(p, &to_screen) {
+                Some(i) => self.active = i,
+                None => self.add_light(to_image(p)),
+            }
+        } else if response.secondary_clicked()
+            && let Some(i) = self.light_at(p, &to_screen)
+        {
+            self.remove_light(i);
+        }
+    }
+
+    /// A light that is not selected: a small dot in its colour with its number.
+    fn paint_light_marker(&self, painter: &egui::Painter, center: Pos2, i: usize, l: &PointLight) {
+        if self.cursor_mode == CursorMode::Off && !self.light_tool {
+            return;
+        }
+        let outline = Stroke::new(1.5, Color32::from_black_alpha(200));
+        if self.light_tool {
+            let reach = self.falloff_model.reach(l.falloff, l.height) * self.zoom;
+            if reach > 1.0 {
+                painter.circle_stroke(
+                    center,
+                    reach,
+                    Stroke::new(1.0, l.color.gamma_multiply(0.35)),
+                );
+            }
+        }
+        painter.circle(center, 4.5, l.color, outline);
+        painter.text(
+            center + vec2(7.0, -7.0),
+            Align2::LEFT_BOTTOM,
+            format!("{}", i + 1),
+            FontId::monospace(10.0),
+            Color32::from_white_alpha(190),
+        );
+    }
+
     fn paint_light_cursor(&self, painter: &egui::Painter, center: Pos2) {
-        let color = self.light_color;
+        let light = *self.light();
+        let color = light.color;
         let outline = Stroke::new(1.5, Color32::from_black_alpha(200));
         match self.cursor_mode {
             CursorMode::Off => {}
@@ -1445,11 +1849,8 @@ impl App {
             }
             CursorMode::Advanced => {
                 let z = self.zoom;
-                // Where the falloff sphere meets the surface: light reaches zero there.
-                let reach = (self.falloff * self.falloff - self.height * self.height)
-                    .max(0.0)
-                    .sqrt()
-                    * z;
+                // Lunatic/Linear: where light reaches zero. Inverse square: where it halves.
+                let reach = self.falloff_model.reach(light.falloff, light.height) * z;
                 if reach > 1.0 {
                     let pts: Vec<Pos2> = (0..=96)
                         .map(|i| {
@@ -1467,7 +1868,7 @@ impl App {
                 // Height ring: radius equal to the light's elevation (45° incidence).
                 painter.circle_stroke(
                     center,
-                    self.height * z,
+                    light.height * z,
                     Stroke::new(1.0, Color32::from_white_alpha(70)),
                 );
                 painter.line_segment(
@@ -1482,10 +1883,20 @@ impl App {
                 painter.text(
                     center + vec2(10.0, 10.0),
                     Align2::LEFT_TOP,
-                    format!(
-                        "h {:.0} · f {:.0} · ×{:.1}",
-                        self.height, self.falloff, self.brightness
-                    ),
+                    if self.lights.len() > 1 {
+                        format!(
+                            "#{} · h {:.0} · f {:.0} · ×{:.1}",
+                            self.active + 1,
+                            light.height,
+                            light.falloff,
+                            light.brightness
+                        )
+                    } else {
+                        format!(
+                            "h {:.0} · f {:.0} · ×{:.1}",
+                            light.height, light.falloff, light.brightness
+                        )
+                    },
                     FontId::monospace(11.0),
                     Color32::from_white_alpha(200),
                 );
@@ -1523,6 +1934,14 @@ impl App {
             }
             if self.editor.is_none() && i.key_pressed(Key::F) {
                 self.follow_mouse = !self.follow_mouse;
+            }
+            if self.editor.is_none() && i.key_pressed(Key::L) {
+                self.light_tool = !self.light_tool;
+            }
+            if self.editor.is_none()
+                && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+            {
+                self.remove_light(self.active);
             }
             if i.key_pressed(Key::P) {
                 self.playing = !self.playing;
@@ -1737,8 +2156,11 @@ impl App {
             ui.set_max_width(460.0);
             for (k, v) in [
                 ("Load", "Drop files on the window or a texture card, or Browse. Names containing \"normal\"/\"_n\" or \"mask\" go to those slots."),
-                ("Light", "Move with the mouse (Follow Mouse, F) or click/drag to place it."),
-                ("Shift / Ctrl / Alt + drag", "Brightness / Falloff / Height."),
+                ("Paste", "Ctrl+V pastes a copied file or image into the card under the mouse, or the Albedo."),
+                ("Light", "Move the selected light with the mouse (Follow Mouse, F) or click/drag to place it."),
+                ("L", "Light Tool: click to add a light, drag one to move it, right-click to remove it. Delete removes the selected light."),
+                ("Lighting", "Falloff model: Lunatic, Inverse square (Moonfell), Linear (Godot). Hover for the formula."),
+                ("Shift / Ctrl / Alt + drag", "Brightness / Falloff / Height of the selected light."),
                 ("Zoom & pan", "Ctrl+wheel or pinch zooms at the cursor; wheel, Space+drag or middle drag pans."),
                 ("1–4", "View: Final, Albedo, Normal, Light Mask."),
                 ("7–9", "Light cursor: Simple, Advanced, Off."),
@@ -1841,6 +2263,8 @@ impl App {
 /// - `LUNATIC_CREATE=normal,mask` creates those maps from the albedo after loading.
 /// - `LUNATIC_OPEN=create-normal|create-mask|modify-normal|modify-mask|about|help`.
 /// - `LUNATIC_VIEW=final|albedo|normal|mask`, `LUNATIC_LIGHT=x,y` (image pixels).
+/// - `LUNATIC_LIGHTS=x,y;x,y` adds lights, `LUNATIC_FALLOFF=lunatic|moonfell|godot`,
+///   `LUNATIC_LIGHT_TOOL=1` turns the light tool on, `LUNATIC_PASTE=1` pastes the clipboard.
 /// - `LUNATIC_SCREENSHOT=out.png` saves the window after `LUNATIC_SCREENSHOT_FRAMES`
 ///   (default 20) frames and `LUNATIC_SCREENSHOT_AFTER_LOADS` (default 0) file loads, then exits unless `LUNATIC_KEEP_OPEN` is set.
 #[derive(Default)]
@@ -1902,8 +2326,28 @@ impl App {
                 let (x, y) = v.split_once(',')?;
                 Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
             }) {
-                self.light_pos = pos2(x, y);
+                self.light_mut().pos = pos2(x, y);
                 self.follow_mouse = false;
+            }
+            // LUNATIC_LIGHTS="x,y;x,y;…" adds more lights (copies of the first).
+            if let Some(v) = var("LUNATIC_LIGHTS") {
+                for pair in v.split(';') {
+                    if let Some((x, y)) = pair.split_once(',')
+                        && let (Ok(x), Ok(y)) = (x.trim().parse(), y.trim().parse())
+                    {
+                        self.add_light(pos2(x, y));
+                    }
+                }
+                self.follow_mouse = false;
+            }
+            if let Some(m) = var("LUNATIC_FALLOFF").and_then(|v| Falloff::from_name(&v)) {
+                self.falloff_model = m;
+            }
+            if var("LUNATIC_LIGHT_TOOL").is_some() {
+                self.light_tool = true;
+            }
+            if var("LUNATIC_PASTE").is_some() {
+                self.paste(ctx, None);
             }
             let algorithm = var("LUNATIC_ALGORITHM").and_then(|v| Algorithm::from_name(&v));
             let normal_params = || NormalParams {
@@ -1967,6 +2411,32 @@ impl App {
     }
 }
 
+#[cfg(test)]
+impl App {
+    /// (light count, active light).
+    pub fn test_lights(&self) -> (usize, usize) {
+        (self.lights.len(), self.active)
+    }
+
+    pub fn test_light_pos(&self, i: usize) -> Pos2 {
+        self.lights[i].pos
+    }
+
+    /// Screen position of an image position on the canvas, as last laid out.
+    pub fn test_screen_of(&self, img: Pos2) -> Pos2 {
+        self.last_canvas.min + self.pan + img.to_vec2() * self.zoom
+    }
+
+    pub fn test_albedo_path(&self) -> Option<PathBuf> {
+        self.albedo.as_ref()?.path.clone()
+    }
+
+    /// Pretend arboard came up empty so the next frame's Paste events are handled.
+    pub fn test_expect_paste(&mut self) {
+        self.paste_fallback = Some(None);
+    }
+}
+
 impl eframe::App for App {
     fn on_exit(&mut self) {
         // Stop the Wayland drop listener while winit's display is still connected.
@@ -1977,6 +2447,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_clipboard(&ctx);
         self.handle_drops(&ctx);
         self.poll_watcher(&ctx);
         self.advance_animation(&ctx);

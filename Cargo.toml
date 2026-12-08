@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+# Same build eframe already uses; read directly for Ctrl+V file lists and images.
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 asefile = "0.3.8"
 # No `system_fonts`: egui's bundled emoji/icon fonts keep button glyphs identical on every OS.
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }

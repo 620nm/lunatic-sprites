@@ -31,17 +31,28 @@ path dependency.
 - **Textures**: Albedo, Normal and Light Mask cards with Browse, Remove, Create, Modify and
   Export. Drop files on the window or on a specific card. Files named `*normal*`/`*_n` or
   `*mask*` go to those slots.
+- **Paste (Ctrl+V)**: pastes a copied file (from Explorer, Dolphin, Nautilus, or a copied
+  path or `file://` URI) or a copied image (from Aseprite, a browser or a screenshot tool).
+  The paste goes into the card under the mouse, otherwise to the Albedo. Images are saved
+  as `pasted-*.png` under the user cache folder (`%LOCALAPPDATA%` or `~/.cache`, in
+  `lunatic-sprites/pasted`), so they can be re-exported. Shift+Insert works too, and text
+  fields keep normal copy, cut and paste.
 - **Aseprite**: frames are flattened with Aseprite's blend modes, and animated files get a
   frame picker and playback (P). Layers or groups whose names contain `normal` or `mask`
   become the Normal and Light Mask maps, even while hidden. Everything else is the albedo.
 - **Hot reload**: loaded files are watched through their parent directory, which survives
   Aseprite's save-by-rename, and reloads are debounced. Created maps regenerate on reload,
   and zoom, pan and light position are kept.
-- **Lighting**: light color, Brightness, Falloff, Height, Ambient and Light Mask strength,
-  each with a reset button. Views are Final/Albedo/Normal/Light Mask (keys 1–4). The light
+- **Lighting**: a falloff model (Lunatic, Inverse square or Linear; hover for the formula),
+  light color, Brightness, Falloff, Height, Ambient and Light Mask strength, each with a
+  reset button. Views are Final/Albedo/Normal/Light Mask (keys 1–4). The light
   cursor can be Simple, Advanced (falloff reach ring and readout) or Off (keys 7–9).
 - **Light controls**: Follow Mouse (F), or click/drag to place the light.
   Shift/Ctrl/Alt+drag adjusts Brightness/Falloff/Height.
+- **Multiple lights** (up to 32): the Lights strip selects (click), removes (right-click)
+  or adds (+) lights. The selected light follows the sliders, Light Color and the mouse.
+  The Light Tool (L) adds a light where you click, drags lights to move them and removes
+  them on right-click. Delete removes the selected light. Every light adds to the result.
 - **Background**: BG Color, Detect BG (most common border color) and Hide BG. Hidden pixels
   are also left out of created maps.
 - **Canvas**: Ctrl+wheel/pinch zoom at the cursor; wheel, Space+drag or middle-drag pans.
@@ -61,10 +72,19 @@ path dependency.
 ## Lighting model
 
 Per pixel: `N` is decoded from the normal map (OpenGL convention, +Y up), and `L` points from
-the pixel to a light `height` px above the surface.
-`attenuation = (1 − min(d / falloff, 1))²` over the 3D distance `d`.
-`final = albedo · (ambient + brightness · attenuation · max(N·L, 0) · mix(1, mask, strength) · color)`,
-computed in a gamma-2 approximation of linear light.
+the pixel to a light `height` px above the surface. Summed over all lights:
+`final = albedo · (ambient + mix(1, mask, strength) · Σ brightness · attenuation · max(N·L, 0) · color)`.
+
+| Model | Attenuation | Working space | Matches |
+|---|---|---|---|
+| Lunatic (default) | `(1 − min(d/r, 1))²`, 3D distance; zero at the radius | gamma 2.0 | This app's original look |
+| Inverse square | `1 / (1 + (d/r)²)`, 3D distance to the pixel corner; never reaches zero | exact sRGB; mask is Rec. 709 luminance | Pixel Art Lighter (Moonfell) `renderPixels` |
+| Linear | `max(0, 1 − d_xy/r)`, distance in the sprite plane; height only tilts `L` | sRGB (no linearisation) | Godot PointLight2D with a radial gradient texture, additive blend, no HDR 2D |
+
+Rendering stays interactive with many lights. Lunatic and Linear only visit pixels within
+each light's radius, the image is shaded in row bands across threads, and the canvas
+re-renders only when a light, map or setting changes. A 512×512 sprite with 16 lights takes
+about 1–3 ms in a release build (the `many_lights_stay_interactive` test).
 
 ## Platform notes
 
@@ -88,6 +108,11 @@ computed in a gamma-2 approximation of linear light.
 - **Drops on Windows and X11:** `src/app_tests.rs` runs full app frames headlessly, with
   `RawInput::dropped_files` set the way winit delivers drops on those platforms. It checks
   slot routing and that dropped files hot-reload.
+- **Clipboard:** `src/app_tests.rs` covers egui's paste events (a `file://` URI and an
+  image). A nested-KWin run with `wl-copy` (`text/uri-list`, then `image/png`) and
+  `LUNATIC_PASTE=1` loaded both through arboard's Wayland data-control backend. The
+  Windows build compiles the same arboard path (CF_HDROP file lists, DIB/PNG images), but
+  has not been run on Windows.
 - **Windows runtime:** the `.exe` was run under Wine. It loaded an Aseprite file and
   hot-reloaded it after Aseprite saved over it.
 
@@ -97,6 +122,8 @@ These environment variables drive the app for screenshots and regression checks:
 `LUNATIC_CREATE=normal,mask`, `LUNATIC_VIEW=final|albedo|normal|mask`, `LUNATIC_LIGHT=x,y`,
 `LUNATIC_OPEN=create-normal|create-mask|modify-normal|modify-mask|about|help`,
 `LUNATIC_ALGORITHM=sobel|moonfell` (for created normals),
+`LUNATIC_LIGHTS=x,y;x,y` (extra lights), `LUNATIC_FALLOFF=lunatic|moonfell|godot`,
+`LUNATIC_LIGHT_TOOL=1`, `LUNATIC_PASTE=1` (paste the clipboard at start),
 `LUNATIC_SCREENSHOT=out.png` (with `LUNATIC_SCREENSHOT_FRAMES`, default 20, and
 `LUNATIC_SCREENSHOT_AFTER_LOADS`, default 0), and
 `LUNATIC_KEEP_OPEN`. Example:

@@ -49,12 +49,18 @@ fn loads_and_lights_tales_from_space_sprites() {
             height: 25.0,
             falloff: 70.0,
             brightness: 2.5,
-            ambient: 0.15,
-            mask_strength: 1.0,
             color: [1.0; 3],
         };
-        let lit = lighting::shade(&decoded.albedo, Some(&field), None, &hidden, &light);
-        assert_eq!(lit.dimensions(), (w, h));
+        for model in lighting::Falloff::ALL {
+            let scene = lighting::Scene {
+                model,
+                ambient: 0.15,
+                mask_strength: 1.0,
+                lights: &[light],
+            };
+            let lit = lighting::shade(&decoded.albedo, Some(&field), None, &hidden, &scene);
+            assert_eq!(lit.dimensions(), (w, h));
+        }
         eprintln!("{rel}: {w}x{h}, {} frame(s)", decoded.frames);
     }
 }

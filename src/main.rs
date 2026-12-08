@@ -16,6 +16,7 @@ mod icons;
 mod lighting;
 mod loader;
 mod moonfell;
+mod paste;
 mod theme;
 mod watch;
 #[cfg(target_os = "linux")]
@@ -81,6 +82,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1240.0, 900.0])
             .with_min_inner_size([760.0, 560.0])
             .with_drag_and_drop(true),
+        // Ctrl+V arrives as a key press so the app can paste files and images itself.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native(
