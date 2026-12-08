@@ -3,8 +3,16 @@
 A desktop lighting preview for pixel art (Linux Wayland/X11 and Windows). It brings the
 *Pixel Art Lighter* web tool's workflow to a native Rust app. Load an albedo, a normal map
 and a light mask, then move a point light over the sprite to see how it reads under dynamic
-light. Normal maps are created with
-[`spritefusion-sprite-normals`](../spritefusion-sprite-normals).
+light. Normal maps are created with one of two algorithms:
+
+- **Sobel** (default): [`spritefusion-sprite-normals`](../spritefusion-sprite-normals).
+  It builds a smooth height field from the silhouette's distance transform and blurred
+  shading, then differentiates it per pixel. The result is smoothly shaded.
+- **Moonfell**: a port of Pixel Art Lighter's own generator (`src/moonfell.rs`, MIT,
+  © 2026 Red Hat Sprite). It groups connected same-colour pixels and gives each group one
+  quantised direction, with optional facet splitting and outline merging. The result stays
+  faceted, like the art. Its output matches the original JavaScript byte for byte
+  (`tests/fixtures/moonfell/`).
 
 **Live editing:** drop an `.aseprite` file in and keep painting in Aseprite. Each save
 reloads the preview, and any created maps are rebuilt from the new pixels.
@@ -38,9 +46,12 @@ path dependency.
   are also left out of created maps.
 - **Canvas**: Ctrl+wheel/pinch zoom at the cursor; wheel, Space+drag or middle-drag pans.
   Fit, an integer "1:1" zoom, and Export Final lighting as PNG.
-- **Create Normal Map**: presets (Architecture/Character/Object/Terrain) plus the
-  spritefusion parameters: normal/shape/detail strength, shape radius, edge width, detail
-  scale, per-cell sheet processing, DirectX green and invert X. Shows a live preview.
+- **Create Normal Map**: an Algorithm toggle (Sobel or Moonfell), presets
+  (Architecture/Character/Object/Terrain) and per-cell sheet processing, DirectX green and
+  invert X for both. Shows a live preview.
+  - Sobel adds normal/shape/detail strength, shape radius, edge width and detail scale.
+  - Moonfell adds the original's Shape Strength, Normal Strength, Edge Width, Facet
+    Splitting and Merge Outlines.
 - **Create Light Mask**: shading strength, darkest/lightest value, cavity darkening.
 - **Modify**: Wand (contiguous or global, sourced from any map), Pencil and Marquee, where
   Shift adds and Alt removes. Normals: 9 direction buttons with Angle Strength, a clickable
@@ -85,6 +96,7 @@ computed in a gamma-2 approximation of linear light.
 These environment variables drive the app for screenshots and regression checks:
 `LUNATIC_CREATE=normal,mask`, `LUNATIC_VIEW=final|albedo|normal|mask`, `LUNATIC_LIGHT=x,y`,
 `LUNATIC_OPEN=create-normal|create-mask|modify-normal|modify-mask|about|help`,
+`LUNATIC_ALGORITHM=sobel|moonfell` (for created normals),
 `LUNATIC_SCREENSHOT=out.png` (with `LUNATIC_SCREENSHOT_FRAMES`, default 20, and
 `LUNATIC_SCREENSHOT_AFTER_LOADS`, default 0), and
 `LUNATIC_KEEP_OPEN`. Example:

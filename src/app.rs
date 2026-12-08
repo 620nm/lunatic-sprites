@@ -11,7 +11,7 @@ use eframe::egui::{
 use image::RgbaImage;
 
 use crate::editor::Editor;
-use crate::generate::{self, MaskParams, NormalParams, Preset};
+use crate::generate::{self, Algorithm, MaskParams, NormalParams, Preset};
 use crate::lighting::{self, Light, NormalField};
 use crate::loader::{self, Decoded, Slot};
 use crate::theme;
@@ -344,7 +344,9 @@ impl App {
                         "mask"
                     }
                 ),
-                MapSource::Normal(p) => format!("Created · {}", p.preset.label()),
+                MapSource::Normal(p) => {
+                    format!("Created · {} · {}", p.algorithm.label(), p.preset.label())
+                }
                 MapSource::Mask(_) => "Created from Albedo".into(),
                 MapSource::Edited { name, .. } => name.clone(),
             }),
@@ -1569,22 +1571,54 @@ impl App {
                 if g.slot == Slot::Normal {
                     let p = &mut g.normal;
                     ui.horizontal(|ui| {
+                        ui.label("Algorithm").on_hover_text("How surface directions are estimated from the albedo.");
+                        for algorithm in Algorithm::ALL {
+                            if ui
+                                .selectable_label(p.algorithm == algorithm, algorithm.label())
+                                .on_hover_text(algorithm.tooltip())
+                                .clicked()
+                            {
+                                p.algorithm = algorithm;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
                         ui.label("Preset").on_hover_text("Starting point for the selected subject type.");
                         egui::ComboBox::from_id_salt("preset").selected_text(p.preset.label()).show_ui(ui, |ui| {
                             for preset in Preset::ALL {
                                 if ui.selectable_label(p.preset == preset, preset.label()).clicked() {
-                                    *p = NormalParams { frame_w: p.frame_w, frame_h: p.frame_h, ..NormalParams::from_preset(preset) };
+                                    *p = NormalParams {
+                                        algorithm: p.algorithm,
+                                        frame_w: p.frame_w,
+                                        frame_h: p.frame_h,
+                                        directx: p.directx,
+                                        invert_x: p.invert_x,
+                                        ..NormalParams::from_preset(preset)
+                                    };
                                 }
                             }
                         });
                     });
                     egui::Grid::new("normal-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                        if p.algorithm == Algorithm::Moonfell {
+                            let m = &mut p.moonfell;
+                            row(ui, "Shape Strength", "Scale of the estimated height slopes (%).", &mut m.shape_strength, 0.0..=200.0, 1.0);
+                            row(ui, "Normal Strength", "Tilt of every final direction (%).", &mut m.normal_strength, 0.0..=300.0, 1.0);
+                            let mut edge = m.edge_width as f32;
+                            row(ui, "Edge Width", "Smoothing passes over the height field. Low values keep thin edges sharp.", &mut edge, 0.0..=6.0, 1.0);
+                            m.edge_width = edge as u32;
+                            row(ui, "Facet Splitting", "How readily large color clusters split into several facets.", &mut m.facets, 0.0..=100.0, 1.0);
+                            ui.label("Merge Outlines").on_hover_text("Give dark outlines the direction of the surface beside them.");
+                            ui.checkbox(&mut m.merge_outlines, "");
+                            ui.end_row();
+                        } else {
                         row(ui, "Normal Strength", "Overall strength of the map.", &mut p.normal_strength, 0.0..=8.0, 0.05);
                         row(ui, "Shape Strength", "Silhouette volume: how domed the sprite's outline is.", &mut p.shape_strength, 0.0..=8.0, 0.05);
                         row(ui, "Shape Radius", "Distance (px) over which the silhouette slope falls off.", &mut p.shape_radius, 0.5..=64.0, 0.1);
                         row(ui, "Edge Width", "Smoothing (px) of the silhouette. Low values keep thin edges sharp.", &mut p.shape_softness, 0.0..=8.0, 0.05);
                         row(ui, "Detail Strength", "Relief from painted shading.", &mut p.detail_strength, 0.0..=8.0, 0.1);
                         row(ui, "Detail Scale", "Shading smoothing (px).", &mut p.detail_scale, 0.6..=8.0, 0.05);
+                        }
                         ui.label("Frame Cells").on_hover_text("Process each W×H cell of a sprite sheet separately (0 = whole image).");
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(&mut p.frame_w).range(0..=4096).prefix("W "));
@@ -1871,8 +1905,18 @@ impl App {
                 self.light_pos = pos2(x, y);
                 self.follow_mouse = false;
             }
+            let algorithm = var("LUNATIC_ALGORITHM").and_then(|v| Algorithm::from_name(&v));
+            let normal_params = || NormalParams {
+                algorithm: algorithm.unwrap_or(Algorithm::Sobel),
+                ..NormalParams::default()
+            };
             match var("LUNATIC_OPEN").as_deref() {
-                Some("create-normal") => self.open_generator(Slot::Normal),
+                Some("create-normal") => {
+                    self.open_generator(Slot::Normal);
+                    if let Some(g) = &mut self.generator {
+                        g.normal = normal_params();
+                    }
+                }
                 Some("create-mask") => self.open_generator(Slot::Mask),
                 Some("about") => self.show_about = true,
                 Some("help") => self.show_help = true,
@@ -1880,7 +1924,7 @@ impl App {
             }
             for slot in std::mem::take(&mut self.automation.create) {
                 *self.source_mut(slot) = Some(if slot == Slot::Normal {
-                    MapSource::Normal(NormalParams::default())
+                    MapSource::Normal(normal_params())
                 } else {
                     MapSource::Mask(MaskParams::default())
                 });

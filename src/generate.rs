@@ -1,10 +1,52 @@
 //! "Create" generators for the Normal and Light Mask maps.
 //!
-//! Normals come from `spritefusion-sprite-normals`: a silhouette distance field plus
-//! Oklab-lightness relief, per connected island, Sobel-differentiated into normals.
+//! Normals come from one of two algorithms:
+//! - [`Algorithm::Sobel`]: `spritefusion-sprite-normals`. A silhouette distance field
+//!   plus Oklab-lightness relief, per connected island, Sobel-differentiated into
+//!   smoothly shaded normals.
+//! - [`Algorithm::Moonfell`]: the faceted generator of Pixel Art Lighter (see
+//!   [`crate::moonfell`]). One quantised direction per same-colour cluster.
 
-use image::{Rgba, RgbaImage};
+use image::{GenericImage, GenericImageView, Rgba, RgbaImage};
 use spritefusion_sprite_normals::{NormalFormat, NormalSettings, generate_normal};
+
+use crate::moonfell::{self, MoonfellParams};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Algorithm {
+    Sobel,
+    Moonfell,
+}
+
+impl Algorithm {
+    pub const ALL: [Algorithm; 2] = [Algorithm::Sobel, Algorithm::Moonfell];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Algorithm::Sobel => "Sobel",
+            Algorithm::Moonfell => "Moonfell",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Algorithm::Sobel => {
+                "Smooth shading: silhouette distance field and painted shading, \
+                 differentiated per pixel (spritefusion-sprite-normals)."
+            }
+            Algorithm::Moonfell => {
+                "Faceted: one quantised direction per same-colour cluster, \
+                 as in Pixel Art Lighter. Keeps the pixel-art look."
+            }
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|a| a.label().eq_ignore_ascii_case(name))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
@@ -35,7 +77,10 @@ impl Preset {
 /// Parameters shown in the Create Normal Map dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormalParams {
+    pub algorithm: Algorithm,
     pub preset: Preset,
+    /// Controls of the Moonfell algorithm; the fields below belong to Sobel.
+    pub moonfell: MoonfellParams,
     /// Silhouette volume (spritefusion `shape_strength`).
     pub shape_strength: f32,
     /// Distance over which silhouette slopes fall off, px.
@@ -59,7 +104,9 @@ impl NormalParams {
     pub fn from_preset(preset: Preset) -> Self {
         let d = NormalSettings::default();
         let base = Self {
+            algorithm: Algorithm::Sobel,
             preset,
+            moonfell: MoonfellParams::from_preset(preset),
             shape_strength: d.shape_strength,
             shape_radius: d.shape_radius,
             shape_softness: d.shape_softness,
@@ -104,12 +151,17 @@ impl NormalParams {
         }
     }
 
-    fn settings(&self, size: (u32, u32)) -> NormalSettings {
-        let frame = (self.frame_w > 0
+    /// Frame cell size, if it tiles an image of `size` exactly.
+    fn frame(&self, size: (u32, u32)) -> Option<(u32, u32)> {
+        (self.frame_w > 0
             && self.frame_h > 0
             && size.0.is_multiple_of(self.frame_w)
             && size.1.is_multiple_of(self.frame_h))
-        .then_some((self.frame_w, self.frame_h));
+        .then_some((self.frame_w, self.frame_h))
+    }
+
+    fn settings(&self, size: (u32, u32)) -> NormalSettings {
+        let frame = self.frame(size);
         NormalSettings {
             shape_radius: self.shape_radius.clamp(0.5, 512.0),
             shape_strength: self.shape_strength.clamp(0.0, 8.0),
@@ -148,8 +200,44 @@ pub fn cutout(albedo: &RgbaImage, hidden: &[bool]) -> RgbaImage {
 }
 
 pub fn normal_map(albedo: &RgbaImage, params: &NormalParams) -> Result<RgbaImage, String> {
-    let settings = params.settings(albedo.dimensions());
-    generate_normal(albedo, &settings).map_err(|e| e.to_string())
+    match params.algorithm {
+        Algorithm::Sobel => {
+            let settings = params.settings(albedo.dimensions());
+            generate_normal(albedo, &settings).map_err(|e| e.to_string())
+        }
+        Algorithm::Moonfell => Ok(moonfell_map(albedo, params)),
+    }
+}
+
+/// Moonfell per frame cell, then the output convention (it generates OpenGL, +X right).
+fn moonfell_map(albedo: &RgbaImage, params: &NormalParams) -> RgbaImage {
+    let (w, h) = albedo.dimensions();
+    let mut out = match params.frame((w, h)) {
+        None => moonfell::normal_map(albedo, params.preset, &params.moonfell),
+        Some((fw, fh)) => {
+            let mut out = RgbaImage::new(w, h);
+            for y in (0..h).step_by(fh as usize) {
+                for x in (0..w).step_by(fw as usize) {
+                    let cell = albedo.view(x, y, fw, fh).to_image();
+                    let cell = moonfell::normal_map(&cell, params.preset, &params.moonfell);
+                    out.copy_from(&cell, x, y)
+                        .expect("cell lies inside the image");
+                }
+            }
+            out
+        }
+    };
+    if params.directx || params.invert_x {
+        for p in out.pixels_mut() {
+            if params.invert_x {
+                p[0] = 255 - p[0];
+            }
+            if params.directx {
+                p[1] = 255 - p[1];
+            }
+        }
+    }
+    out
 }
 
 /// Parameters shown in the Create Light Mask dialog.
@@ -245,6 +333,56 @@ mod tests {
         for preset in Preset::ALL {
             let n = normal_map(&disc(), &NormalParams::from_preset(preset)).unwrap();
             assert_eq!(n.dimensions(), (16, 16));
+        }
+    }
+
+    #[test]
+    fn both_algorithms_generate_every_preset() {
+        for algorithm in Algorithm::ALL {
+            for preset in Preset::ALL {
+                let params = NormalParams {
+                    algorithm,
+                    ..NormalParams::from_preset(preset)
+                };
+                assert_eq!(normal_map(&disc(), &params).unwrap().dimensions(), (16, 16));
+            }
+        }
+    }
+
+    #[test]
+    fn moonfell_frame_cells_and_directx() {
+        let sheet = RgbaImage::from_fn(32, 16, |x, y| *disc().get_pixel(x % 16, y));
+        let base = NormalParams {
+            algorithm: Algorithm::Moonfell,
+            frame_w: 16,
+            frame_h: 16,
+            ..NormalParams::default()
+        };
+        let gl = normal_map(&sheet, &base).unwrap();
+        // Both cells match the single-sprite result.
+        let single = normal_map(
+            &disc(),
+            &NormalParams {
+                frame_w: 0,
+                frame_h: 0,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        for (x, y, p) in single.enumerate_pixels() {
+            assert_eq!(gl.get_pixel(x, y), p);
+            assert_eq!(gl.get_pixel(x + 16, y), p);
+        }
+        let dx = normal_map(
+            &sheet,
+            &NormalParams {
+                directx: true,
+                ..base
+            },
+        )
+        .unwrap();
+        for (a, b) in gl.pixels().zip(dx.pixels()) {
+            assert_eq!(b[1], 255 - a[1]);
         }
     }
 

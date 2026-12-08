@@ -15,6 +15,7 @@ mod generate;
 mod icons;
 mod lighting;
 mod loader;
+mod moonfell;
 mod theme;
 mod watch;
 #[cfg(target_os = "linux")]
